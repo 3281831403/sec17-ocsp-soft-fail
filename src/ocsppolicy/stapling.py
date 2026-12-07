@@ -17,7 +17,7 @@ MODES = ("hard-fail", "soft-fail")
 STATUSES = ("good", "revoked", "unknown")
 RESPONDER = re.compile(r"^CN=[A-Za-z0-9][A-Za-z0-9.-]{1,62}$")
 SERIAL = re.compile(r"^[0-9A-Fa-f]{8,40}$")
-NONCE = re.compile(r"^[a-z0-9-]{4,32}$")
+NONCE = re.compile(r"^[A-Za-z0-9-]{4,32}$")
 STAPLE_KEYS = ("responder", "serial", "status", "this_update", "next_update", "nonce", "produced_at")
 
 
@@ -73,15 +73,47 @@ def _rejected(stage, reason):
     }
 
 
-def _fallback(state, reason):
-    return {
-        "state": "fallback",
-        "stage": state["stage"],
-        "stages": list(state["stages"]),
-        "revoked": False,
-        "reason": reason,
-        "mode": state["mode"],
+def _check(serial, responder, status, delegated, nonce):
+    """Recompute a stable digest over the conclusion's identity fields."""
+    payload = "{0}|{1}|{2}|{3}|{4}".format(serial, responder, status, delegated, nonce)
+    return "ocsp_" + hashlib.sha256(payload.encode("ascii")).hexdigest()[:20]
+
+
+def _conclusion(name, stage, stages, *, serial, responder, status, delegated, nonce, revoked, reason=None, mode=None):
+    """Build a terminal conclusion with the fixed conclusion field set."""
+    result = {
+        "state": name,
+        "stage": stage,
+        "stages": list(stages),
+        "revoked": revoked,
+        "serial": serial,
+        "responder": responder,
+        "status": status,
+        "delegated": delegated,
+        "nonce": nonce,
+        "check": _check(serial, responder, status, delegated, nonce),
     }
+    if reason is not None:
+        result["reason"] = reason
+    if mode is not None:
+        result["mode"] = mode
+    return result
+
+
+def _fallback(state, reason, *, serial, responder, status, delegated, nonce):
+    return _conclusion(
+        "fallback",
+        state["stage"],
+        state["stages"],
+        serial=serial,
+        responder=responder,
+        status=status,
+        delegated=delegated,
+        nonce=nonce,
+        revoked=False,
+        reason=reason,
+        mode=state["mode"],
+    )
 
 
 def profile():
@@ -137,16 +169,24 @@ def parse_staple(parsed, staple, request):
     declared = _text(req["serial"], 40, 8)
     if SERIAL.match(declared) is None:
         _fail()
-    serial = declared
+    serial = declared.lower()
     request_nonce = None
     if req["nonce"] is not None:
         request_nonce = _text(req["nonce"], 32)
         if NONCE.match(request_nonce) is None:
             _fail()
     if staple is None:
-        if parsed["mode"] == "hard-fail":
+        if parsed["mode"] == "hard-fail" or parsed["require_staple"]:
             return _skip("staple", "missing")
-        return _fallback({"stage": "staple", "stages": list(STAGES[:2]), "mode": parsed["mode"]}, "missing")
+        return _fallback(
+            {"stage": "staple", "stages": list(STAGES[:2]), "mode": parsed["mode"]},
+            "missing",
+            serial=serial,
+            responder=None,
+            status=None,
+            delegated=False,
+            nonce=request_nonce,
+        )
     item = _exact(staple, STAPLE_KEYS)
     responder = _text(item["responder"], 71)
     if RESPONDER.match(responder) is None:
@@ -154,7 +194,7 @@ def parse_staple(parsed, staple, request):
     stapled_serial = _text(item["serial"], 40, 8)
     if SERIAL.match(stapled_serial) is None:
         _fail()
-    if stapled_serial.lower() != serial:
+    if stapled_serial.lower() != serial.lower():
         return _skip("staple", "serial")
     if item["status"] not in STATUSES:
         _fail()
@@ -163,7 +203,12 @@ def parse_staple(parsed, staple, request):
     if next_update <= this_update:
         _fail()
     produced_at = _int(item["produced_at"], 0, 10 ** 9)
-    if parsed["require_nonce"] and item["nonce"] != request_nonce:
+    response_nonce = None
+    if item["nonce"] is not None:
+        response_nonce = _text(item["nonce"], 32)
+    if response_nonce is not None and response_nonce != request_nonce:
+        return _skip("staple", "nonce")
+    if parsed["require_nonce"] and response_nonce is None:
         return _skip("staple", "nonce")
     state = dict(parsed)
     state.update(
@@ -178,7 +223,7 @@ def parse_staple(parsed, staple, request):
                 "this_update": this_update,
                 "next_update": next_update,
                 "produced_at": produced_at,
-                "nonce": item["nonce"],
+                "nonce": response_nonce,
             },
         }
     )
@@ -194,7 +239,7 @@ def authorize_responder(stapled, cert):
     if RESPONDER.match(issuer) is None:
         _fail()
     responder = stapled["staple"]["responder"]
-    if responder not in stapled["trusted_responders"]:
+    if responder != issuer and responder not in stapled["trusted_responders"]:
         return _skip("responder", "unauthorized")
     state = dict(stapled)
     state.update(
@@ -218,30 +263,29 @@ def check_fresh(authorized, now):
     skew = authorized["clock_skew"]
     if stamp < item["this_update"]:
         return _skip("fresh", "not_yet")
-    if stamp > item["next_update"]:
+    if stamp >= item["next_update"]:
         return _skip("fresh", "stale")
-    if stamp - item["produced_at"] > authorized["max_age"]:
+    if stamp - item["this_update"] > authorized["max_age"]:
         return _skip("fresh", "stale")
+    if not stamp - skew <= item["produced_at"] <= stamp + skew:
+        return _skip("fresh", "future")
     state = dict(authorized)
     state.update({"state": "fresh", "stage": "fresh", "stages": list(STAGES[:4]), "now": stamp})
     return state
 
 
 def _good(fresh):
-    return {
-        "state": "good",
-        "stage": "verdict",
-        "stages": list(STAGES),
-        "revoked": False,
-        "serial": fresh["serial"],
-        "responder": fresh["staple"]["responder"],
-        "status": "good",
-        "delegated": fresh["delegated"],
-        "nonce": fresh["staple"]["nonce"],
-        "check": "ocsp_" + hashlib.sha256(
-            "{0}|{1}|{2}".format(fresh["serial"], fresh["staple"]["this_update"], fresh["staple"]["responder"]).encode("ascii")
-        ).hexdigest()[:20],
-    }
+    return _conclusion(
+        "good",
+        "verdict",
+        STAGES,
+        serial=fresh["serial"],
+        responder=fresh["staple"]["responder"],
+        status="good",
+        delegated=fresh["delegated"],
+        nonce=fresh["staple"]["nonce"],
+        revoked=False,
+    )
 
 
 def judge_status(fresh):
@@ -249,25 +293,32 @@ def judge_status(fresh):
     if fresh.get("state") != "fresh":
         return fresh
     status = fresh["staple"]["status"]
-    if status == "revoked" and fresh["mode"] == "hard-fail":
-        return {
-            "state": "revoked",
-            "stage": "verdict",
-            "stages": list(STAGES),
-            "revoked": True,
-            "serial": fresh["serial"],
-            "responder": fresh["staple"]["responder"],
-            "status": "revoked",
-            "reason": "revoked",
-            "check": "ocsp_" + hashlib.sha256(
-                "{0}|revoked".format(fresh["serial"]).encode("ascii")
-            ).hexdigest()[:20],
-        }
-    if status in ("good", "unknown"):
+    if status == "revoked":
+        return _conclusion(
+            "revoked",
+            "verdict",
+            STAGES,
+            serial=fresh["serial"],
+            responder=fresh["staple"]["responder"],
+            status="revoked",
+            delegated=fresh["delegated"],
+            nonce=fresh["staple"]["nonce"],
+            revoked=True,
+            reason="revoked",
+        )
+    if status == "good":
         return _good(fresh)
     if fresh["mode"] == "hard-fail":
         return _skip("status", "unknown")
-    return _fallback({"stage": "status", "stages": list(STAGES[:5]), "mode": fresh["mode"]}, "unknown")
+    return _fallback(
+        {"stage": "status", "stages": list(STAGES[:5]), "mode": fresh["mode"]},
+        "unknown",
+        serial=fresh["serial"],
+        responder=fresh["staple"]["responder"],
+        status="unknown",
+        delegated=fresh["delegated"],
+        nonce=fresh["staple"]["nonce"],
+    )
 
 
 def run_ocsp(document, cert, request, staple, now):
